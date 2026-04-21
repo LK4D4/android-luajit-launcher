@@ -21,6 +21,10 @@ import android.widget.Toast
 import androidx.annotation.RequiresApi
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import org.koreader.launcher.device.Device
 import org.koreader.launcher.dialog.LightDialog
 import org.koreader.launcher.extensions.*
@@ -56,6 +60,17 @@ class MainActivity : NativeActivity(), LuaInterface,
 
     // surface used on devices that need a view
     private var view: NativeSurfaceView? = null
+    private var needsInsetsResync = false
+    private var awaitingVisibleInsetsForRestore = false
+    @Suppress("DEPRECATION")
+    private val restoreLegacyFullscreenListener = View.OnSystemUiVisibilityChangeListener { visibility ->
+        if (hasWindowFocus() && FullscreenHelper.shouldRestoreLegacyFullscreen(visibility)) {
+            window.decorView.post { setFullscreenLayout() }
+        }
+    }
+    private val restoreInsetsFullscreenRunnable = Runnable { restoreInsetsFullscreen() }
+    private val resyncInsetsFullscreenRunnable = Runnable { resyncInsetsFullscreen() }
+
     private class NativeSurfaceView(context: Context): SurfaceView(context),
         SurfaceHolder.Callback {
         init { holder.addCallback(this) }
@@ -116,6 +131,14 @@ class MainActivity : NativeActivity(), LuaInterface,
 
         // Window background must be black for vertical and horizontal lines to be visible
         window.setBackgroundDrawableResource(android.R.color.black)
+        if (!FullscreenHelper.shouldScheduleInsetsRecovery(Build.VERSION.SDK_INT)) {
+            window.decorView.setOnSystemUiVisibilityChangeListener(restoreLegacyFullscreenListener)
+        } else {
+            ViewCompat.setOnApplyWindowInsetsListener(window.decorView) { _, insets ->
+                handleInsetsApplied(insets)
+                insets
+            }
+        }
 
         val surfaceKind: String = if (device.needsView) {
             view = NativeSurfaceView(this)
@@ -152,6 +175,9 @@ class MainActivity : NativeActivity(), LuaInterface,
         device.epd.resume()
         timeout.onResume(this)
         isResumed = true
+        Log.d(tag, "onResume(): focus=${hasWindowFocus()} needsInsetsResync=$needsInsetsResync")
+        setFullscreenLayout()
+        scheduleInsetsFullscreenRecovery()
     }
 
     /* Called when another activity is taking focus. */
@@ -160,6 +186,11 @@ class MainActivity : NativeActivity(), LuaInterface,
         device.epd.pause()
         timeout.onPause(this)
         isResumed = false
+        window.decorView.removeCallbacks(restoreInsetsFullscreenRunnable)
+        window.decorView.removeCallbacks(resyncInsetsFullscreenRunnable)
+        awaitingVisibleInsetsForRestore = false
+        needsInsetsResync = FullscreenHelper.shouldResyncInsetsAfterPause(Build.VERSION.SDK_INT)
+        Log.d(tag, "onPause(): mark needsInsetsResync=$needsInsetsResync")
         intent = null
     }
 
@@ -245,7 +276,16 @@ class MainActivity : NativeActivity(), LuaInterface,
     /* Called when the activity focus changes */
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) setFullscreenLayout()
+        Log.d(tag, "onWindowFocusChanged(hasFocus=$hasFocus)")
+        if (hasFocus) {
+            setFullscreenLayout()
+            scheduleInsetsFullscreenRecovery()
+        } else if (isResumed &&
+            FullscreenHelper.shouldResyncInsetsAfterFocusLoss(Build.VERSION.SDK_INT)
+        ) {
+            needsInsetsResync = true
+            Log.d(tag, "onWindowFocusChanged(): mark needsInsetsResync=true after focus loss")
+        }
     }
 
     /* Called when the activity is going to be destroyed */
@@ -820,15 +860,78 @@ class MainActivity : NativeActivity(), LuaInterface,
     private fun setFullscreenLayout() {
         val decorView = window.decorView
         when {
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT ->
-                decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_FULLSCREEN or
-                    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
-                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
-                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
-                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
-                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+            FullscreenHelper.usesLegacyFullscreenFlags(Build.VERSION.SDK_INT) ->
+                decorView.systemUiVisibility = FullscreenHelper.legacySystemUiVisibility()
             else -> decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LOW_PROFILE
         }
+    }
+
+    private fun scheduleInsetsFullscreenRecovery() {
+        if (!FullscreenHelper.shouldScheduleInsetsRecovery(Build.VERSION.SDK_INT)) return
+
+        val decorView = window.decorView
+        decorView.removeCallbacks(restoreInsetsFullscreenRunnable)
+        decorView.removeCallbacks(resyncInsetsFullscreenRunnable)
+        Log.d(
+            tag,
+            "scheduleInsetsFullscreenRecovery(): focus=${hasWindowFocus()} " +
+                "resumed=$isResumed needsInsetsResync=$needsInsetsResync"
+        )
+        if (needsInsetsResync) {
+            awaitingVisibleInsetsForRestore = true
+            decorView.post(resyncInsetsFullscreenRunnable)
+            decorView.postDelayed(
+                restoreInsetsFullscreenRunnable,
+                FullscreenHelper.insetsResyncFallbackDelayMillis()
+            )
+        } else {
+            awaitingVisibleInsetsForRestore = false
+            decorView.post(restoreInsetsFullscreenRunnable)
+            decorView.postDelayed(
+                restoreInsetsFullscreenRunnable,
+                FullscreenHelper.insetsRecoveryDelayMillis()
+            )
+        }
+    }
+
+    private fun resyncInsetsFullscreen() {
+        if (!isResumed || !hasWindowFocus()) return
+
+        val decorView = window.decorView
+        val controller = WindowCompat.getInsetsController(window, decorView) ?: return
+        Log.d(tag, "resyncInsetsFullscreen(): show system bars and wait for visible insets")
+        controller.show(WindowInsetsCompat.Type.systemBars())
+        ViewCompat.requestApplyInsets(decorView)
+        needsInsetsResync = false
+    }
+
+    private fun restoreInsetsFullscreen() {
+        if (!isResumed || !hasWindowFocus()) return
+
+        val decorView = window.decorView
+        val controller = WindowCompat.getInsetsController(window, decorView) ?: return
+        awaitingVisibleInsetsForRestore = false
+        Log.d(tag, "restoreInsetsFullscreen(): hide system bars")
+        controller.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller.hide(WindowInsetsCompat.Type.systemBars())
+    }
+
+    private fun handleInsetsApplied(insets: WindowInsetsCompat) {
+        if (!awaitingVisibleInsetsForRestore) return
+
+        val statusBarsVisible = insets.isVisible(WindowInsetsCompat.Type.statusBars())
+        val navigationBarsVisible = insets.isVisible(WindowInsetsCompat.Type.navigationBars())
+        Log.d(
+            tag,
+            "handleInsetsApplied(): statusBarsVisible=$statusBarsVisible " +
+                "navigationBarsVisible=$navigationBarsVisible"
+        )
+        if (!statusBarsVisible && !navigationBarsVisible) return
+
+        awaitingVisibleInsetsForRestore = false
+        window.decorView.removeCallbacks(restoreInsetsFullscreenRunnable)
+        window.decorView.post(restoreInsetsFullscreenRunnable)
     }
 
     private class Box<T> {
